@@ -1,0 +1,7 @@
+streamlit==1.49.0
+neo4j==5.28.2
+pandas==2.3.2
+openpyxl==3.1.5
+streamlit-agraph==0.0.45
+python-dotenv==1.1.1
+pyvis
