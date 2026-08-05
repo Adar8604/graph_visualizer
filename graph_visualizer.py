@@ -8,27 +8,25 @@ import streamlit.components.v1 as components
 class GraphVisualizer:
 
     def __init__(self):
-        self.colors = {
-            "Customer": "#EE79A4",
-            "PAN": "#EE79A4",
-            "Account": "#E5A8D9",
-            "Mobile": "#BAA867",
-            "Email": "#A8E6F0",
-            "UPI": "#AAF2C9",
-            "Address": "#FFC681",
-            "IFSC": "#C7A2B0"
-        }
+        
+        # Predefined professional flat color palette
+        self.palette = [
+            "#EE79A4", "#E5A8D9", "#BAA867", "#A8E6F0", 
+            "#AAF2C9", "#FFC681", "#C7A2B0", "#8CB4E2",
+            "#D0E6A5", "#FF9F80", "#C5A3FF", "#6DD5ED"
+        ]
+        
+        # State to keep track of dynamically assigned colors
+        self.assigned_colors = {}
+        self.color_index = 0
 
-        self.shapes = {
-            "Customer": "dot",
-            "PAN": "dot",
-            "Account": "dot",
-            "Mobile": "dot",
-            "Email": "dot",
-            "UPI": "dot",
-            "Address": "dot",
-            "IFSC": "dot"
-        }
+    def get_color_for_label(self, label):
+        """Assigns and remembers a color for any new label it encounters."""
+        if label not in self.assigned_colors:
+            self.assigned_colors[label] = self.palette[self.color_index % len(self.palette)]
+            self.color_index += 1
+        return self.assigned_colors[label]
+
 
     def show(self, neo4j_nodes, neo4j_edges):
 
@@ -48,14 +46,18 @@ class GraphVisualizer:
             for k, v in props.items():
                 tooltip += f"{k} : {v}<br>"
 
-            size = 38 if label == "Customer" else 18
+            # Dynamically fetch color based on the label
+            node_color = self.get_color_for_label(label)
+
+            # Make the node slightly larger, logic could be applied here if needed
+            size = 25 
 
             net.add_node(
                 str(node["id"]),
                 label=node["title"],
                 title=tooltip,
-                color=self.colors.get(label, "#AAAAAA"),
-                shape=self.shapes.get(label, "dot"),
+                color=node_color,
+                shape="dot",
                 size=size,
                 group=label
             )

@@ -7,7 +7,7 @@ class Neo4jService:
         self,
         uri="bolt://localhost:7687",
         username="neo4j",
-        password="12345678"
+        password="12345678" # <-- Replace with your password
     ):
 
         self.driver = GraphDatabase.driver(
@@ -19,179 +19,90 @@ class Neo4jService:
         self.driver.close()
 
     ####################################################################
-    # Constraints
-    ####################################################################
-
-    def create_constraints(self):
-
-        queries = [
-
-            """
-            CREATE CONSTRAINT customer IF NOT EXISTS
-            FOR (c:Customer)
-            REQUIRE c.id IS UNIQUE
-            """,
-
-            """
-            CREATE CONSTRAINT pan IF NOT EXISTS
-            FOR (n:PAN)
-            REQUIRE n.value IS UNIQUE
-            """,
-
-            """
-            CREATE CONSTRAINT account IF NOT EXISTS
-            FOR (n:Account)
-            REQUIRE n.value IS UNIQUE
-            """,
-
-            """
-            CREATE CONSTRAINT mobile IF NOT EXISTS
-            FOR (n:Mobile)
-            REQUIRE n.value IS UNIQUE
-            """,
-
-            """
-            CREATE CONSTRAINT email IF NOT EXISTS
-            FOR (n:Email)
-            REQUIRE n.value IS UNIQUE
-            """,
-
-            """
-            CREATE CONSTRAINT upi IF NOT EXISTS
-            FOR (n:UPI)
-            REQUIRE n.value IS UNIQUE
-            """,
-
-            """
-            CREATE CONSTRAINT address IF NOT EXISTS
-            FOR (n:Address)
-            REQUIRE n.value IS UNIQUE
-            """,
-
-            """
-            CREATE CONSTRAINT ifsc IF NOT EXISTS
-            FOR (n:IFSC)
-            REQUIRE n.value IS UNIQUE
-            """
-
-        ]
-
-        with self.driver.session() as session:
-
-            for q in queries:
-                session.run(q)
-
-    ####################################################################
     # Delete Graph
     ####################################################################
 
     def clear_database(self):
 
         with self.driver.session() as session:
-
             session.run("""
             MATCH (n)
             DETACH DELETE n
             """)
 
     ####################################################################
-    # Insert One Customer
+    # Dynamic Single Row Insert
     ####################################################################
 
     @staticmethod
-    def _insert_customer(tx, row):
+    def _insert_dynamic(tx, row, root_col, other_cols):
+        
+        # 1. Get root value and sanitize label
+        root_val = str(row[root_col]).strip()
+        
+        # Skip if the root node is missing for this row
+        if not root_val or root_val.lower() in ['nan', 'none', 'null', 'nat']:
+            return 
 
-        tx.run("""
+        root_label = str(root_col).replace(" ", "_").replace(".", "")
+        
+        # Ensure we always use the property key "value" so our universal search works
+        cypher = f"MERGE (root:{root_label} {{value: $root_val}})\n"
+        params = {"root_val": root_val}
 
-        MERGE (c:Customer {id:$customer_id})
+        # 2. Iterate through all other columns
+        for col in other_cols:
+            val = str(row[col]).strip()
+            
+            # Only create node/edge if the value actually exists
+            if val and val.lower() not in ['nan', 'none', 'null', 'nat', '']:
+                col_label = str(col).replace(" ", "_").replace(".", "")
+                rel_type = f"HAS_{col_label.upper()}"
+                param_key = f"val_{col_label}"
 
-        SET c.name=$name
+                cypher += f"MERGE (n_{col_label}:{col_label} {{value: ${param_key}}})\n"
+                cypher += f"MERGE (root)-[:{rel_type}]->(n_{col_label})\n"
+                params[param_key] = val
 
-        MERGE (pan:PAN {value:$pan})
-        MERGE (acc:Account {value:$account})
-        MERGE (mob:Mobile {value:$mobile})
-        MERGE (email:Email {value:$email})
-        MERGE (upi:UPI {value:$upi})
-        MERGE (addr:Address {value:$address})
-        MERGE (ifsc:IFSC {value:$ifsc})
-
-        MERGE (c)-[:HAS_PAN]->(pan)
-        MERGE (c)-[:HAS_ACCOUNT]->(acc)
-        MERGE (c)-[:HAS_MOBILE]->(mob)
-        MERGE (c)-[:HAS_EMAIL]->(email)
-        MERGE (c)-[:HAS_UPI]->(upi)
-        MERGE (c)-[:HAS_ADDRESS]->(addr)
-        MERGE (c)-[:HAS_IFSC]->(ifsc)
-
-        """,
-
-        customer_id=row["Customer_ID"],
-        name=row["Name"],
-        pan=str(row["PAN"]),
-        account=str(row["Account_Number"]),
-        mobile=str(row["Mobile"]),
-        email=str(row["Email"]),
-        upi=str(row["UPI"]),
-        address=str(row["Address"]),
-        ifsc=str(row["IFSC"])
-
-        )
+        # 3. Execute the dynamically built query
+        tx.run(cypher, **params)
 
     ####################################################################
     # Bulk Insert
     ####################################################################
 
-    def insert_dataframe(self, dataframe):
+    def insert_dataframe(self, dataframe, root_col):
+        
+        other_cols = [c for c in dataframe.columns if c != root_col]
 
         with self.driver.session() as session:
-
             for _, row in dataframe.iterrows():
-
                 session.execute_write(
-                    self._insert_customer,
-                    row
+                    self._insert_dynamic,
+                    row,
+                    root_col,
+                    other_cols
                 )
 
     ####################################################################
-    # Graph Statistics
+    # Dynamic Graph Statistics
     ####################################################################
 
     def get_statistics(self):
-
-        labels = [
-            "Customer",
-            "PAN",
-            "Account",
-            "Mobile",
-            "Email",
-            "UPI",
-            "Address",
-            "IFSC"
-        ]
-
         stats = {}
-
         with self.driver.session() as session:
-
+            
+            # Get all unique node labels currently in the database
+            labels_result = session.run("CALL db.labels()")
+            labels = [record[0] for record in labels_result]
+            
+            # Count nodes per label
             for label in labels:
-
-                result = session.run(
-                    f"""
-                    MATCH (n:{label})
-                    RETURN count(n) AS cnt
-                    """
-                )
-
+                result = session.run(f"MATCH (n:{label}) RETURN count(n) AS cnt")
                 stats[label] = result.single()["cnt"]
 
-            result = session.run("""
-
-            MATCH ()-[r]->()
-
-            RETURN count(r) AS cnt
-
-            """)
-
-            stats["Relationships"] = result.single()["cnt"]
+            # Count total relationships
+            rel_result = session.run("MATCH ()-[r]->() RETURN count(r) AS cnt")
+            stats["Relationships"] = rel_result.single()["cnt"]
 
         return stats
