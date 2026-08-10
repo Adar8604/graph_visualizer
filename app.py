@@ -5,12 +5,12 @@ from graph_service import GraphService
 from graph_visualizer import GraphVisualizer
 
 st.set_page_config(
-    page_title="Dynamic Graph Analysis",
+    page_title="Large Scale KYC Link Analysis",
     layout="wide"
 )
 
 # ---------------------------------------------------
-# Services
+# Services Initialization
 # ---------------------------------------------------
 
 if "service" not in st.session_state:
@@ -26,71 +26,108 @@ visualizer = st.session_state.visualizer
 # Title
 # ---------------------------------------------------
 
-st.title("🔗 Dynamic Graph Analysis")
+st.title("🛡️ GraphTrace")
+st.caption("Entity resolution & network graph analysis for financial data")
 
 # ---------------------------------------------------
-# Sidebar
+# Sidebar - Multi File Upload
 # ---------------------------------------------------
 
 with st.sidebar:
-    st.header("Upload Dataset")
+    st.header("Upload Datasets")
     
-    uploaded_file = st.file_uploader(
-        "Choose Excel",
-        type=["xlsx"]
+    uploaded_files = st.file_uploader(
+        "Choose Excel or CSV files",
+        type=["xlsx", "csv"],
+        accept_multiple_files=True
     )
 
-    if uploaded_file is not None:
-        # Read file into dataframe here
-        df = pd.read_excel(uploaded_file)
+    if uploaded_files:
+        st.info(f"📁 {len(uploaded_files)} file(s) selected")
         
-        st.success(f"Loaded {len(df)} rows")
+        # Read header from first file to detect columns dynamically
+        first_file = uploaded_files[0]
+        if first_file.name.endswith('.csv'):
+            sample_df = pd.read_csv(first_file, nrows=5)
+        else:
+            sample_df = pd.read_excel(first_file, nrows=5)
+
+        first_file.seek(0)
+        columns = sample_df.columns.tolist()
         
-        # Dynamic Root Selection
-        columns = df.columns.tolist()
         root_col = st.selectbox(
             "Select Root (Central) Column", 
             options=columns,
-            help="This column will act as the central node. All other columns will connect to it."
+            help="This column acts as the primary hub for linking all attributes."
         )
 
-        if st.button("Import Data"):
-            with st.spinner("Importing into Neo4j..."):
-                stats = service.import_excel(df, root_col)
-            st.success("Import Complete")
+        clear_existing = st.checkbox("Clear existing database before import", value=False)
+
+        if st.button("Import"):
+            if clear_existing:
+                with st.spinner("Clearing Database..."):
+                    service.clear_db()
+
+            # Step 1: Create indexes on dynamic columns
+            service.prepare_indexes(columns)
+
+            # Step 2: Iterate through all uploaded files and process in chunks
+            progress_bar = st.progress(0)
+            status_text = st.empty()
+            
+            chunk_size = 20000  # 20k rows per batch
+            total_files = len(uploaded_files)
+
+            for file_idx, file in enumerate(uploaded_files):
+                status_text.text(f"Processing {file.name} ({file_idx + 1}/{total_files})...")
+                
+                if file.name.endswith('.csv'):
+                    # Streaming CSV chunks directly
+                    for chunk in pd.read_csv(file, chunksize=chunk_size):
+                        service.process_chunk(chunk, root_col)
+                else:
+                    # Reading Excel file in chunks
+                    full_df = pd.read_excel(file)
+                    num_chunks = (len(full_df) // chunk_size) + 1
+                    for i in range(num_chunks):
+                        chunk = full_df.iloc[i * chunk_size : (i + 1) * chunk_size]
+                        if not chunk.empty:
+                            service.process_chunk(chunk, root_col)
+
+                progress_bar.progress((file_idx + 1) / total_files)
+
+            st.success("Import Complete!")
 
 # ---------------------------------------------------
-# Statistics (Dynamic)
+# Statistics Display
 # ---------------------------------------------------
 
 stats = service.statistics()
 
 if stats:
-    # Remove relationships from the dict to display separately
     rel_count = stats.pop("Relationships", 0)
     
     st.subheader("Database Metrics")
-    st.write(f"**Total Relationships:** {rel_count}")
+    st.write(f"**Total Relationships:** {rel_count:,}")
     
-    # Create dynamic columns (4 per row) for the metric cards
     cols = st.columns(4)
     idx = 0
     for label, count in stats.items():
-        cols[idx % 4].metric(label, count)
+        cols[idx % 4].metric(label, f"{count:,}")
         idx += 1
 
 st.divider()
 
 # ---------------------------------------------------
-# Search
+# Search & Visualization
 # ---------------------------------------------------
 
-col1, col2 = st.columns([3,1])
+col1, col2 = st.columns([3, 1])
 
 with col1:
     search = st.text_input(
         "Universal Search",
-        placeholder="Enter any value (e.g. ID, Email, Phone)..."
+        placeholder="Enter value..."
     )
 
 with col2:
@@ -99,10 +136,6 @@ with col2:
         [1, 2, 3, 4, 5, 6],
         index=0
     )
-
-# ---------------------------------------------------
-# Graph
-# ---------------------------------------------------
 
 if st.button("Search Graph"):
     if search.strip() == "":

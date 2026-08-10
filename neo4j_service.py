@@ -1,4 +1,5 @@
 from neo4j import GraphDatabase
+import pandas as pd
 
 
 class Neo4jService:
@@ -7,9 +8,8 @@ class Neo4jService:
         self,
         uri="bolt://localhost:7687",
         username="neo4j",
-        password="12345678" # <-- Replace with your password
+        password="12345678"  # <-- Replace with your password
     ):
-
         self.driver = GraphDatabase.driver(
             uri,
             auth=(username, password)
@@ -18,91 +18,104 @@ class Neo4jService:
     def close(self):
         self.driver.close()
 
+    def clear_database(self):
+        with self.driver.session() as session:
+            session.run("MATCH (n) DETACH DELETE n")
+
     ####################################################################
-    # Delete Graph
+    # Dynamic Index Creation (CRITICAL FOR 80M+ ROWS)
     ####################################################################
 
-    def clear_database(self):
+    def create_dynamic_indexes(self, columns):
+        """Creates range indexes on all dynamic labels to prevent slowdowns."""
+        with self.driver.session() as session:
+            for col in columns:
+                clean_label = str(col).replace(" ", "_").replace(".", "")
+                query = f"""
+                CREATE INDEX index_{clean_label.lower()} IF NOT EXISTS
+                FOR (n:{clean_label}) ON (n.value)
+                """
+                session.run(query)
+
+    ####################################################################
+    # High-Speed Vectorized Batch Insertion using UNWIND
+    ####################################################################
+
+    def insert_chunk_batch(self, df: pd.DataFrame, root_col: str):
+        """Inserts a chunk of data using optimized UNWIND batching."""
+        root_label = str(root_col).replace(" ", "_").replace(".", "")
+        other_cols = [c for c in df.columns if c != root_col]
+
+        # Clean string values and drop complete NaN rows for root
+        df = df.copy()
+        df[root_col] = df[root_col].astype(str).str.strip()
+        df = df[~df[root_col].isin(['nan', 'None', 'null', 'NaN', 'NaT', ''])]
+
+        if df.empty:
+            return
 
         with self.driver.session() as session:
-            session.run("""
-            MATCH (n)
-            DETACH DELETE n
-            """)
+            # 1. Batch insert all Root Nodes first
+            root_vals = df[root_col].unique().tolist()
+            session.run(
+                f"UNWIND $batch AS val MERGE (r:{root_label} {{value: val}})",
+                batch=root_vals
+            )
 
-    ####################################################################
-    # Dynamic Single Row Insert
-    ####################################################################
-
-    @staticmethod
-    def _insert_dynamic(tx, row, root_col, other_cols):
-        
-        # 1. Get root value and sanitize label
-        root_val = str(row[root_col]).strip()
-        
-        # Skip if the root node is missing for this row
-        if not root_val or root_val.lower() in ['nan', 'none', 'null', 'nat']:
-            return 
-
-        root_label = str(root_col).replace(" ", "_").replace(".", "")
-        
-        # Ensure we always use the property key "value" so our universal search works
-        cypher = f"MERGE (root:{root_label} {{value: $root_val}})\n"
-        params = {"root_val": root_val}
-
-        # 2. Iterate through all other columns
-        for col in other_cols:
-            val = str(row[col]).strip()
-            
-            # Only create node/edge if the value actually exists
-            if val and val.lower() not in ['nan', 'none', 'null', 'nat', '']:
+            # 2. Batch insert each connected attribute column
+            for col in other_cols:
                 col_label = str(col).replace(" ", "_").replace(".", "")
                 rel_type = f"HAS_{col_label.upper()}"
-                param_key = f"val_{col_label}"
 
-                cypher += f"MERGE (n_{col_label}:{col_label} {{value: ${param_key}}})\n"
-                cypher += f"MERGE (root)-[:{rel_type}]->(n_{col_label})\n"
-                params[param_key] = val
+                # Extract non-null pairs using fast Pandas operations
+                sub_df = df[[root_col, col]].dropna()
+                sub_df[col] = sub_df[col].astype(str).str.strip()
+                sub_df = sub_df[~sub_df[col].isin(['nan', 'None', 'null', 'NaN', 'NaT', ''])]
 
-        # 3. Execute the dynamically built query
-        tx.run(cypher, **params)
+                if sub_df.empty:
+                    continue
 
-    ####################################################################
-    # Bulk Insert
-    ####################################################################
+                # Prepare fast list of dict pairs: [{'root': '...', 'val': '...'}, ...]
+                pairs = sub_df.rename(columns={root_col: "root", col: "val"}).to_dict('records')
 
-    def insert_dataframe(self, dataframe, root_col):
-        
-        other_cols = [c for c in dataframe.columns if c != root_col]
-
-        with self.driver.session() as session:
-            for _, row in dataframe.iterrows():
-                session.execute_write(
-                    self._insert_dynamic,
-                    row,
-                    root_col,
-                    other_cols
-                )
+                # Execute batch connection in Cypher
+                cypher = f"""
+                UNWIND $pairs AS pair
+                MATCH (r:{root_label} {{value: pair.root}})
+                MERGE (a:{col_label} {{value: pair.val}})
+                MERGE (r)-[:{rel_type}]->(a)
+                """
+                session.run(cypher, pairs=pairs)
 
     ####################################################################
     # Dynamic Graph Statistics
+    ####################################################################
+
+####################################################################
+    # Dynamic Graph Statistics (Cleaned)
     ####################################################################
 
     def get_statistics(self):
         stats = {}
         with self.driver.session() as session:
             
-            # Get all unique node labels currently in the database
+            # 1. Get all labels that exist in database metadata
             labels_result = session.run("CALL db.labels()")
             labels = [record[0] for record in labels_result]
             
-            # Count nodes per label
+            # 2. Count nodes and ONLY add to stats if count > 0
             for label in labels:
                 result = session.run(f"MATCH (n:{label}) RETURN count(n) AS cnt")
-                stats[label] = result.single()["cnt"]
+                cnt = result.single()["cnt"]
+                
+                if cnt > 0:
+                    stats[label] = cnt
 
-            # Count total relationships
+            # 3. Count total relationships and add if > 0
             rel_result = session.run("MATCH ()-[r]->() RETURN count(r) AS cnt")
-            stats["Relationships"] = rel_result.single()["cnt"]
+            rel_cnt = rel_result.single()["cnt"]
+            
+            if rel_cnt > 0:
+                stats["Relationships"] = rel_cnt
 
         return stats
