@@ -55,48 +55,69 @@ with st.sidebar:
         first_file.seek(0)
         columns = sample_df.columns.tolist()
         
+        # 1. Select the Root
         root_col = st.selectbox(
             "Select Root (Central) Column", 
             options=columns,
-            help="This column acts as the primary hub for linking all attributes."
+            help="This column acts as the primary hub for linking attributes."
+        )
+
+        # 2. Select the Attributes to keep (defaults to all except root)
+        available_attributes = [c for c in columns if c != root_col]
+        
+        selected_attributes = st.multiselect(
+            "Select Attribute Columns to Link",
+            options=available_attributes,
+            default=available_attributes,
+            help="Remove columns you do not want mapped in the graph (e.g., generic addresses, names)."
         )
 
         clear_existing = st.checkbox("Clear existing database before import", value=False)
 
         if st.button("Import"):
-            if clear_existing:
-                with st.spinner("Clearing Database..."):
-                    service.clear_db()
+            if not selected_attributes:
+                st.error("Please select at least one attribute column to link.")
+            else:
+                if clear_existing:
+                    with st.spinner("Clearing Database..."):
+                        service.clear_db()
 
-            # Step 1: Create indexes on dynamic columns
-            service.prepare_indexes(columns)
+                # Define exactly which columns to keep for processing
+                columns_to_keep = [root_col] + selected_attributes
 
-            # Step 2: Iterate through all uploaded files and process in chunks
-            progress_bar = st.progress(0)
-            status_text = st.empty()
-            
-            chunk_size = 20000  # 20k rows per batch
-            total_files = len(uploaded_files)
+                # Step 1: Create indexes on dynamic columns (only the selected ones)
+                service.prepare_indexes(columns_to_keep)
 
-            for file_idx, file in enumerate(uploaded_files):
-                status_text.text(f"Processing {file.name} ({file_idx + 1}/{total_files})...")
+                # Step 2: Iterate through all uploaded files and process in chunks
+                progress_bar = st.progress(0)
+                status_text = st.empty()
                 
-                if file.name.endswith('.csv'):
-                    # Streaming CSV chunks directly
-                    for chunk in pd.read_csv(file, chunksize=chunk_size):
-                        service.process_chunk(chunk, root_col)
-                else:
-                    # Reading Excel file in chunks
-                    full_df = pd.read_excel(file)
-                    num_chunks = (len(full_df) // chunk_size) + 1
-                    for i in range(num_chunks):
-                        chunk = full_df.iloc[i * chunk_size : (i + 1) * chunk_size]
-                        if not chunk.empty:
-                            service.process_chunk(chunk, root_col)
+                chunk_size = 20000  # 20k rows per batch
+                total_files = len(uploaded_files)
 
-                progress_bar.progress((file_idx + 1) / total_files)
+                for file_idx, file in enumerate(uploaded_files):
+                    status_text.text(f"Processing {file.name} ({file_idx + 1}/{total_files})...")
+                    
+                    if file.name.endswith('.csv'):
+                        # Streaming CSV chunks directly
+                        for chunk in pd.read_csv(file, chunksize=chunk_size):
+                            # Filter chunk to only include selected columns before sending to backend
+                            filtered_chunk = chunk[columns_to_keep]
+                            service.process_chunk(filtered_chunk, root_col)
+                    else:
+                        # Reading Excel file in chunks
+                        full_df = pd.read_excel(file)
+                        num_chunks = (len(full_df) // chunk_size) + 1
+                        for i in range(num_chunks):
+                            chunk = full_df.iloc[i * chunk_size : (i + 1) * chunk_size]
+                            if not chunk.empty:
+                                # Filter chunk to only include selected columns before sending to backend
+                                filtered_chunk = chunk[columns_to_keep]
+                                service.process_chunk(filtered_chunk, root_col)
 
-            st.success("Import Complete!")
+                    progress_bar.progress((file_idx + 1) / total_files)
+
+                st.success("Import Complete!")
 
 # ---------------------------------------------------
 # Statistics Display
